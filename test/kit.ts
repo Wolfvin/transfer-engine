@@ -22,7 +22,7 @@ export interface Harness {
 }
 
 export async function startHarness(over: Partial<UploadRouterOptions> = {}): Promise<Harness> {
-  const root = mkdtempSync(join(tmpdir(), 'upload-engine-'));
+  const root = mkdtempSync(join(tmpdir(), 'transfer-engine-'));
   const live = join(root, 'live');
   const staging = join(root, 'staging');
   const engine = createUploadRouter({

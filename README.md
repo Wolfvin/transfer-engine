@@ -1,6 +1,7 @@
-# upload-engine
+# transfer-engine
 
-A resumable, de-duplicating, parallel file-upload engine that plugs into any app. Born in
+A resumable, parallel file-transfer engine (upload and download) that plugs into any app, plus a small setup for
+TanStack Query. Born in
 [Panggung Slide](https://github.com/Wolfvin/Coretax-Auto-Downloader) (a 105 MB presentation uploaded over a slow link
 that kept dropping), extracted here so it can be experimented on in isolation and then dropped into anything.
 
@@ -28,22 +29,33 @@ that kept dropping), extracted here so it can be experimented on in isolation an
 - **`resilientRequest`**: the same watchdog + retry for an *ordinary single request* (a form post, one photo) without the package protocol.
   It will not retry a POST whose body was fully sent (that could create the thing twice) unless you say `idempotent: true`.
 
+## Downloads
+
+`downloadFile` fetches one file in ranges from any server that answers `Range` requests: in parallel, resuming from the
+parts it already has, with the same retry, offline wait, turn taking and adaptive connections as uploads.
+
+## Data layer
+
+`transfer-engine/data` holds default settings for TanStack Query and `bindSocket`, which turns server events into stale
+cache keys. See [docs/DATA.md](docs/DATA.md).
+
 ## Shape
 
 ```
-upload-engine            protocol: types, defaults, byte-range arithmetic (pure)
-upload-engine/server     Staging (the folder logic) + createUploadRouter (Express adapter)
-upload-engine/client     uploadPackage, resilientRequest, AdaptiveController, browser transports (XHR with progress, fetch)
-upload-engine/client/node  Node transport (node:http with backpressure-paced progress)
+transfer-engine            protocol: types, defaults, byte-range arithmetic (pure)
+transfer-engine/server     Staging (the folder logic) + createUploadRouter (Express adapter)
+transfer-engine/data       dataDefaults, bindSocket (TanStack Query setup; no dependency on it)
+transfer-engine/client     uploadPackage, downloadFile, resilientRequest, AdaptiveController, browser transports (XHR with progress, fetch)
+transfer-engine/client/node  Node transport (node:http with backpressure-paced progress)
 ```
 
-The engine knows nothing about *what* is uploaded. The host says **where** (`resolve`: auth + folders) and **what makes a
+The engine knows nothing about *what* is transferred. The host says **where** (`resolve`: auth + folders) and **what makes a
 finished upload valid** (`commit.validate`). See [docs/INTEGRATION.md](docs/INTEGRATION.md) and
 [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ```ts
 // server (Express)
-import { createUploadRouter, UploadError } from 'upload-engine/server';
+import { createUploadRouter, UploadError } from 'transfer-engine/server';
 const engine = createUploadRouter({
   resolve: async (req) => ({ key: userId(req), liveDir: '/data/u1/live', stagingDir: '/data/u1/next' }),
   commit: {
@@ -55,7 +67,7 @@ const engine = createUploadRouter({
 app.use('/api/deck', engine.router); // before any body parser
 
 // client (browser)
-import { uploadPackage, contentId } from 'upload-engine/client';
+import { uploadPackage, contentId } from 'transfer-engine/client';
 await uploadPackage({
   endpoint: '/api/deck',
   files: [{ id: await contentId(blob), blob }],

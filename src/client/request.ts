@@ -17,14 +17,14 @@
 //            While the network is offline nothing is sent and no retry is spent: the call waits until it is back, or until
 //            `signal` aborts it. A POST that must not be repeated still is not repeated after the wait.
 
-import { UploadClientError, type Reply, type RequestInit2, type Transport } from './transport';
+import { TransferError, type Reply, type RequestInit2, type Transport } from './transport';
 
 export interface AttemptOptions {
   stallMs: number;
   signal?: AbortSignal;
 }
 
-/** One request with the watchdog. Throws `UploadClientError('stalled', { phase })`; `phase` says whether it hung while sending or waiting for the answer. */
+/** One request with the watchdog. Throws `TransferError('stalled', { phase })`; `phase` says whether it hung while sending or waiting for the answer. */
 export async function attempt(transport: Transport, init: RequestInit2, o: AttemptOptions): Promise<Reply> {
   const body = init.body;
   const size = body === undefined ? 0 : typeof body === 'string' ? body.length : typeof Blob !== 'undefined' && body instanceof Blob ? body.size : -1; // -1: unknown (FormData)
@@ -54,7 +54,7 @@ export async function attempt(transport: Transport, init: RequestInit2, o: Attem
       onSent: () => { sent = true; arm(); init.onSent?.(); },
     });
   } catch (e) {
-    if (stalled && !o.signal?.aborted) throw new UploadClientError(0, 'stalled', { phase: sent ? 'waiting' : 'sending' });
+    if (stalled && !o.signal?.aborted) throw new TransferError(0, 'stalled', { phase: sent ? 'waiting' : 'sending' });
     throw e;
   } finally {
     clearTimeout(timer);
@@ -94,14 +94,14 @@ export interface Trouble {
   state: 'retrying' | 'paused';
   /** Failed tries so far. */
   failures: number;
-  error?: UploadClientError;
+  error?: TransferError;
 }
 
 export interface RetryRules {
   /** Replaces the default decision of which failures to repeat. It cannot make a non-idempotent request unsafe to repeat. */
-  shouldRetry?: (failureCount: number, error: UploadClientError) => boolean;
+  shouldRetry?: (failureCount: number, error: TransferError) => boolean;
   /** Replaces the default backoff (1 s → 8 s). `failureCount` starts at 0. */
-  retryDelay?: (failureCount: number, error: UploadClientError) => number;
+  retryDelay?: (failureCount: number, error: TransferError) => number;
   /** Default: the browser's online/offline events. */
   network?: NetworkState;
 }
@@ -122,7 +122,7 @@ const realSleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resol
 });
 
 export function isRetryable(e: unknown, idempotent: boolean): boolean {
-  if (!(e instanceof UploadClientError)) return false;
+  if (!(e instanceof TransferError)) return false;
   if (e.status === 429) return true; // refused, not processed: safe to repeat
   if (e.code === 'stalled') return idempotent || e.extra.phase === 'sending';
   if (e.code === 'network_error') return idempotent;
@@ -137,20 +137,20 @@ export async function retrying<T>(fn: () => Promise<T>, o: RetryOptions): Promis
   const sleep = o.sleep ?? realSleep;
   const network = o.network ?? browserNetwork;
   let n = 0;
-  let last: UploadClientError | undefined;
+  let last: TransferError | undefined;
   try {
     for (;;) {
       if (!network.isOnline()) {
         o.onTrouble?.({ state: 'paused', failures: n, error: last });
         await untilOnline(network, o.signal);
-        if (o.signal?.aborted) throw new UploadClientError(0, 'upload_cancelled');
+        if (o.signal?.aborted) throw new TransferError(0, 'cancelled');
         o.onTrouble?.(last && { state: 'retrying', failures: n, error: last });
       }
       try {
         return await fn();
       } catch (e) {
-        if (o.signal?.aborted) throw new UploadClientError(0, 'upload_cancelled');
-        if (!(e instanceof UploadClientError)) throw e;
+        if (o.signal?.aborted) throw new TransferError(0, 'cancelled');
+        if (!(e instanceof TransferError)) throw e;
         const wanted = o.shouldRetry ? o.shouldRetry(n, e) && (o.idempotent || isRetryable(e, false)) : isRetryable(e, o.idempotent);
         if (!wanted) throw e;
         last = e;
@@ -195,7 +195,7 @@ export async function resilientRequest(o: ResilientRequestOptions): Promise<Reco
   return retrying(async () => {
     const headers = typeof o.headers === 'function' ? o.headers() : (o.headers ?? {});
     const r = await attempt(o.transport, { method: o.method, url: o.url, headers, body: o.body as RequestInit2['body'], onBytes: o.onBytes, signal: o.signal }, { stallMs: o.stallMs ?? 8000, signal: o.signal });
-    if (r.status < 200 || r.status >= 300) throw new UploadClientError(r.status, typeof r.json.error === 'string' ? r.json.error : 'request_failed', r.json);
+    if (r.status < 200 || r.status >= 300) throw new TransferError(r.status, typeof r.json.error === 'string' ? r.json.error : 'request_failed', r.json);
     return r.json;
   }, {
     retries: o.retries ?? 5, signal: o.signal, sleep: o.sleep, idempotent,

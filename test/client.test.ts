@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
-import { uploadPackage, UploadClientError, type Transport, type UploadFile } from '../src/client';
+import { uploadPackage, TransferError, type Transport, type UploadFile } from '../src/client';
 import { nodeTransport } from '../src/client/node';
 import { AdaptiveController } from '../src/client/adaptive';
 import { idOf, startHarness, type Harness } from './kit';
@@ -30,11 +30,11 @@ describe('client: uploadPackage against the real server', () => {
         const what = `${init.method} ${init.url.replace(h.base, '').replace(/[?&]owner=[0-9a-f]+/, '')}`;
         log.push(what);
         const fault = breakIf?.(init.method, init.url, n++);
-        if (fault === 'drop') throw new UploadClientError(0, 'network_error');
+        if (fault === 'drop') throw new TransferError(0, 'network_error');
         if (fault === 'half' && init.body && typeof init.body !== 'string') {
           const whole = init.body as Blob;
           await nodeTransport.request({ ...init, body: whole.slice(0, Math.floor(whole.size / 2)) }).catch(() => undefined);
-          throw new UploadClientError(0, 'network_error');
+          throw new TransferError(0, 'network_error');
         }
         return nodeTransport.request(init);
       },
@@ -74,7 +74,7 @@ describe('client: uploadPackage against the real server', () => {
     const f = file(randomBytes(300));
     await assert.rejects(
       uploadPackage({ ...base(), files: [{ id: 'bad/id', blob: f.blob }], commit: commit([]) }),
-      (e: unknown) => e instanceof UploadClientError && e.code === 'request_failed',
+      (e: unknown) => e instanceof TransferError && e.code === 'request_failed',
     );
     assert.equal(h.engine.isUploading('k1'), false);
   });
@@ -87,7 +87,7 @@ describe('client: uploadPackage against the real server', () => {
       if (url.includes('/chunk') && ++chunks === 4) ctl.abort();
       return undefined;
     });
-    await assert.rejects(uploadPackage({ ...base(), transport, files: [f], commit: commit([f.id]), concurrency: 1, signal: ctl.signal }), (e: unknown) => e instanceof UploadClientError && e.code === 'upload_cancelled');
+    await assert.rejects(uploadPackage({ ...base(), transport, files: [f], commit: commit([f.id]), concurrency: 1, signal: ctl.signal }), (e: unknown) => e instanceof TransferError && e.code === 'cancelled');
     assert.equal(h.engine.isUploading('k1'), false);
     const second = spy();
     await uploadPackage({ ...base(), transport: second.transport, files: [f], commit: commit([f.id]), concurrency: 1 });
@@ -100,7 +100,7 @@ describe('client: uploadPackage against the real server', () => {
     const liar: UploadFile = { id: idOf(randomBytes(32)), blob: new Blob([new Uint8Array(real)]) };
     await assert.rejects(
       uploadPackage({ ...base(), files: [liar], commit: commit([liar.id]), concurrency: 1 }),
-      (e: unknown) => e instanceof UploadClientError && e.code === 'hash_mismatch',
+      (e: unknown) => e instanceof TransferError && e.code === 'hash_mismatch',
     );
     assert.equal(h.engine.isUploading('k1'), false);
   });
@@ -114,7 +114,7 @@ describe('client: uploadPackage against the real server', () => {
         if (init.url.includes('/chunk') && hung < 2) {
           hung++;
           init.onBytes?.(10); // a little goes out, then nothing: the connection is stuck
-          return new Promise((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(new UploadClientError(0, 'upload_cancelled'))));
+          return new Promise((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(new TransferError(0, 'cancelled'))));
         }
         return nodeTransport.request(init);
       },
@@ -154,11 +154,11 @@ describe('client: uploadPackage against the real server', () => {
     let dropped = false;
     return {
       async request(init) {
-        if (!network.isOnline()) throw new UploadClientError(0, 'network_error');
+        if (!network.isOnline()) throw new TransferError(0, 'network_error');
         if (!dropped && init.url.includes('offset=1048576')) {
           dropped = true;
           network.off();
-          throw new UploadClientError(0, 'network_error');
+          throw new TransferError(0, 'network_error');
         }
         return nodeTransport.request(init);
       },
@@ -177,7 +177,7 @@ describe('client: uploadPackage against the real server', () => {
       },
     });
     assert.ok(states.includes('paused'), states.join());
-    assert.equal(states.at(-1), 'uploading');
+    assert.equal(states.at(-1), 'transferring');
   });
 
   it('offline: cancelling ends the wait, and the same upload gets back in although its lock was never freed', async () => {
@@ -187,7 +187,7 @@ describe('client: uploadPackage against the real server', () => {
     await assert.rejects(
       uploadPackage({ ...base(), transport: dropAt(network), network, files: [f], commit: commit([f.id]), concurrency: 1, signal: ctl.signal,
         onProgress: (p) => { if (p.state === 'paused') ctl.abort(); } }),
-      (e: unknown) => e instanceof UploadClientError && e.code === 'upload_cancelled',
+      (e: unknown) => e instanceof TransferError && e.code === 'cancelled',
     );
     assert.equal(h.engine.isUploading('k1'), true); // the DELETE could not get through
     await uploadPackage({ ...base(), files: [f], commit: commit([f.id]), concurrency: 1 });

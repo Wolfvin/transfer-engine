@@ -3,15 +3,23 @@
 ## Klien
 
 - **uploadPackage** — kirim sekumpulan berkas lalu badan commit (upload paket, resume, dedupe). `src/client/upload.ts`
+- **downloadFile** — unduh berkas per potongan, resume dan paralel (download, Range, unduhan). `src/client/download.ts`
+- **Simpanan unduhan** — potongan di memori atau IndexedDB (`memoryStore`, `browserStore`, resume). `src/client/store.ts`
+- **Pool koneksi** — menjalankan potongan pada beberapa koneksi (parallel). `src/client/pool.ts`
 - **resilientRequest** — satu permintaan biasa dengan ulang otomatis (form, foto, single request). `src/client/request.ts`
 - **Ulang dan deteksi macet** — aturan retry, backoff, stall watchdog, 429 (`shouldRetry`, `retryDelay`, `stallMs`). `src/client/request.ts`
 - **Jeda offline** — menunggu jaringan kembali (offline, pause, `network`). `src/client/request.ts`
-- **Antrean per tujuan** — upload bergiliran (queue, `waiting`). `src/client/upload.ts`
-- **Status progres** — jumlah, kecepatan, koneksi, keadaan (`onProgress`, `state`, `failures`). `src/client/upload.ts`
+- **Antrean per tujuan** — upload bergiliran (queue, `waiting`). `src/client/turns.ts`
+- **Status progres** — jumlah, kecepatan, koneksi, keadaan (`onProgress`, `state`, `failures`). `src/client/progress.ts`
 - **Koneksi adaptif** — memilih jumlah koneksi paralel (concurrency, throughput). `src/client/adaptive.ts`
 - **Transport browser** — XHR dengan progres kirim dan `fetch`. `src/client/transport.ts`
 - **Transport Node** — untuk skrip, tes, dan bench (`nodeTransport`). `src/client/node.ts`
-- **contentId** — sidik isi berkas (SHA-256). `src/client/index.ts`
+- **contentId** — sidik isi berkas (SHA-256). `src/client/content-id.ts`
+
+## Data
+
+- **Setelan TanStack Query** — nilai bawaan cache dan ulang (`dataDefaults`). `src/data/index.ts`
+- **Penghubung socket** — kejadian server menandai data basi (`bindSocket`, invalidate, realtime). `src/data/index.ts`
 
 ## Server
 

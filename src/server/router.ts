@@ -112,7 +112,7 @@ export function createUploadRouter<R extends Record<string, unknown> = Record<st
         res.status(e.status).json({ ...e.extra, ok: false, error: e.code });
         return;
       }
-      (opts.onError ?? ((err) => console.error('[upload-engine]', err)))(e, req);
+      (opts.onError ?? ((err) => console.error('[transfer-engine]', err)))(e, req);
       res.status(500).json({ ok: false, error: 'internal_error' });
     });
   };
