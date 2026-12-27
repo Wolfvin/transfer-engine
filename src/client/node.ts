@@ -4,7 +4,7 @@
 
 import http from 'node:http';
 import https from 'node:https';
-import { UploadClientError, type Reply, type RequestInit2, type Transport } from './transport';
+import { TransferError, type Reply, type RequestInit2, type Transport } from './transport';
 
 const SLICE = 64 * 1024;
 
@@ -23,7 +23,7 @@ export const nodeTransport: Transport = {
           resolve({ status: res.statusCode ?? 0, json });
         });
       });
-      req.on('error', () => reject(signal?.aborted ? new UploadClientError(0, 'upload_cancelled') : new UploadClientError(0, 'network_error')));
+      req.on('error', () => reject(signal?.aborted ? new TransferError(0, 'cancelled') : new TransferError(0, 'network_error')));
       signal?.addEventListener('abort', () => req.destroy(), { once: true });
       if (signal?.aborted) return void req.destroy();
 

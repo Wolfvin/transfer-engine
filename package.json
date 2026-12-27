@@ -1,7 +1,7 @@
 {
-  "name": "upload-engine",
+  "name": "transfer-engine",
   "version": "0.0.0",
-  "description": "Resumable, de-duplicating, parallel file upload engine \u2014 a protocol, a framework-agnostic server core with an Express adapter, and a browser/Node client. Built to be plugged into any app.",
+  "description": "Resumable file transfer (upload and download) with a client, an Express upload adapter, and a small setup for TanStack Query.",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -28,10 +28,15 @@
       "types": "./dist/client/node.d.ts",
       "import": "./dist/client/node.js",
       "require": "./dist/client/node.cjs"
+    },
+    "./data": {
+      "types": "./dist/data/index.d.ts",
+      "import": "./dist/data/index.js",
+      "require": "./dist/data/index.cjs"
     }
   },
   "scripts": {
-    "build": "tsup src/protocol.ts src/server/index.ts src/client/index.ts src/client/node.ts --format cjs,esm --dts --clean",
+    "build": "tsup src/protocol.ts src/server/index.ts src/client/index.ts src/client/node.ts src/data/index.ts --format cjs,esm --dts --clean",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts",
     "bench": "tsx experiments/bench.ts"

@@ -2,7 +2,7 @@
 //        progress, fetch without). A Node implementation lives in ./node.
 // @PART:  client
 
-export class UploadClientError extends Error {
+export class TransferError extends Error {
   constructor(readonly status: number, readonly code: string, readonly extra: Record<string, unknown> = {}) {
     super(code);
   }
@@ -28,7 +28,7 @@ export interface Reply {
 export interface Transport {
   /** True when `onBytes` reports bytes as they leave (needed for stall detection; fetch cannot). */
   readonly reportsProgress?: boolean;
-  /** Resolves for any HTTP status; rejects with `UploadClientError('network_error')` when nothing came back, `upload_cancelled` on abort. */
+  /** Resolves for any HTTP status; rejects with `TransferError('network_error')` when nothing came back, `cancelled` on abort. */
   request(init: RequestInit2): Promise<Reply>;
 }
 
@@ -48,8 +48,8 @@ export const fetchTransport: Transport = {
       onBytes?.(typeof body === 'string' ? body.length : typeof Blob !== 'undefined' && body instanceof Blob ? body.size : 0);
       return { status: res.status, json: parse(await res.text()) };
     } catch (e) {
-      if (signal?.aborted) throw new UploadClientError(0, 'upload_cancelled');
-      throw new UploadClientError(0, 'network_error', { cause: String(e) });
+      if (signal?.aborted) throw new TransferError(0, 'cancelled');
+      throw new TransferError(0, 'network_error', { cause: String(e) });
     }
   },
 };
@@ -65,8 +65,8 @@ export const xhrTransport: Transport = {
       x.upload.onprogress = (e) => onBytes?.(e.loaded);
       x.upload.onload = () => init.onSent?.();
       x.onload = () => resolve({ status: x.status, json: parse(x.responseText) });
-      x.onerror = () => reject(new UploadClientError(0, 'network_error'));
-      x.onabort = () => reject(new UploadClientError(0, 'upload_cancelled'));
+      x.onerror = () => reject(new TransferError(0, 'network_error'));
+      x.onabort = () => reject(new TransferError(0, 'cancelled'));
       signal?.addEventListener('abort', () => x.abort(), { once: true });
       if (signal?.aborted) return x.abort();
       x.send(body);

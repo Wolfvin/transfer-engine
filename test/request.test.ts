@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { resilientRequest, UploadClientError, type RequestInit2, type Transport } from '../src/client';
+import { resilientRequest, TransferError, type RequestInit2, type Transport } from '../src/client';
 
 const ok = (json: Record<string, unknown> = { ok: true }) => ({ status: 200, json });
 const noWait = async () => undefined;
@@ -16,7 +16,7 @@ function scripted(script: Array<(init: RequestInit2) => Promise<{ status: number
 }
 
 const untilAborted = (init: RequestInit2) => new Promise<never>((_r, reject) => {
-  const cancelled = () => reject(new UploadClientError(0, 'upload_cancelled'));
+  const cancelled = () => reject(new TransferError(0, 'cancelled'));
   if (init.signal?.aborted) return cancelled();
   init.signal?.addEventListener('abort', cancelled, { once: true });
 });
@@ -28,7 +28,7 @@ const hangWhileWaiting = (init: RequestInit2) => {
   init.onSent?.(); // the whole body is out, the answer never comes
   return untilAborted(init);
 };
-const dropped = async () => { throw new UploadClientError(0, 'network_error'); };
+const dropped = async () => { throw new TransferError(0, 'network_error'); };
 const good = async () => ok({ ok: true, id: 7 });
 
 const base = { url: 'http://x/y', body: 'hello', stallMs: 60, sleep: noWait };
@@ -56,7 +56,7 @@ describe('resilientRequest', () => {
     const { transport, attempts } = scripted([hangWhileWaiting, good]);
     await assert.rejects(
       resilientRequest({ ...base, transport, method: 'POST' }),
-      (e: unknown) => e instanceof UploadClientError && e.code === 'stalled' && e.extra.phase === 'waiting',
+      (e: unknown) => e instanceof TransferError && e.code === 'stalled' && e.extra.phase === 'waiting',
     );
     assert.equal(attempts(), 1);
   });
@@ -72,7 +72,7 @@ describe('resilientRequest', () => {
     await resilientRequest({ ...base, transport: put.transport, method: 'PUT' });
     assert.equal(put.attempts(), 3);
     const post = scripted([dropped, good]);
-    await assert.rejects(resilientRequest({ ...base, transport: post.transport, method: 'POST' }), (e: unknown) => e instanceof UploadClientError && e.code === 'network_error');
+    await assert.rejects(resilientRequest({ ...base, transport: post.transport, method: 'POST' }), (e: unknown) => e instanceof TransferError && e.code === 'network_error');
     assert.equal(post.attempts(), 1);
   });
 
@@ -81,20 +81,31 @@ describe('resilientRequest', () => {
     await resilientRequest({ ...base, transport: flaky.transport, method: 'PUT' });
     assert.equal(flaky.attempts(), 2);
     const refused = scripted([async () => ({ status: 409, json: { error: 'upload_in_progress' } }), good]);
-    await assert.rejects(resilientRequest({ ...base, transport: refused.transport, method: 'PUT' }), (e: unknown) => e instanceof UploadClientError && e.status === 409 && e.code === 'upload_in_progress');
+    await assert.rejects(resilientRequest({ ...base, transport: refused.transport, method: 'PUT' }), (e: unknown) => e instanceof TransferError && e.status === 409 && e.code === 'upload_in_progress');
     assert.equal(refused.attempts(), 1);
+  });
+
+  it('POST: a 429 is repeated; offline does not make a sent POST repeatable', async () => {
+    const limited = scripted([async () => ({ status: 429, json: {} }), good]);
+    await resilientRequest({ ...base, transport: limited.transport, method: 'POST' });
+    assert.equal(limited.attempts(), 2);
+    let online = true;
+    const network = { isOnline: () => online, subscribe: () => () => undefined };
+    const lost = scripted([async () => { online = false; throw new TransferError(0, 'network_error'); }, good]);
+    await assert.rejects(resilientRequest({ ...base, transport: lost.transport, network, method: 'POST' }), (e: unknown) => e instanceof TransferError && e.code === 'network_error');
+    assert.equal(lost.attempts(), 1);
   });
 
   it('gives up after `retries` and reports the last error', async () => {
     const { transport, attempts } = scripted([dropped]);
-    await assert.rejects(resilientRequest({ ...base, transport, method: 'PUT', retries: 2 }), (e: unknown) => e instanceof UploadClientError && e.code === 'network_error');
+    await assert.rejects(resilientRequest({ ...base, transport, method: 'PUT', retries: 2 }), (e: unknown) => e instanceof TransferError && e.code === 'network_error');
     assert.equal(attempts(), 3);
   });
 
-  it('a user abort is reported as upload_cancelled and not retried', async () => {
+  it('a user abort is reported as cancelled and not retried', async () => {
     const ctl = new AbortController();
     const { transport, attempts } = scripted([async (init) => { ctl.abort(); return hangWhileSending(init); }]);
-    await assert.rejects(resilientRequest({ ...base, transport, method: 'PUT', signal: ctl.signal }), (e: unknown) => e instanceof UploadClientError && e.code === 'upload_cancelled');
+    await assert.rejects(resilientRequest({ ...base, transport, method: 'PUT', signal: ctl.signal }), (e: unknown) => e instanceof TransferError && e.code === 'cancelled');
     assert.equal(attempts(), 1);
   });
 

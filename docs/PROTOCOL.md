@@ -20,6 +20,16 @@ DELETE {base}/upload                          release the lock, KEEP what arrive
 - **Staging is kept** between attempts (up to `staleStagingMs`, 24 h). `begin` first hard-links every `f-*` file of the
   live version into staging, so the client never resends unchanged files.
 
+## Owner (optional)
+
+Every call may carry `?owner=<[a-z0-9]{1,32}>`. The lock remembers the owner given at `begin`:
+
+- `begin` with the same owner is accepted while the lock is still held (the earlier attempt lost its connection).
+- Another owner's upload calls answer `409 upload_not_started`, and its `DELETE` leaves the lock alone.
+
+A call without `owner`, or a lock taken without one, is not checked, so older clients keep working. The bundled client
+derives the owner from the file ids, their sizes and the commit body. It is not a secret; access control is `resolve`.
+
 ## `begin` reply
 
 | field | meaning |
@@ -59,9 +69,13 @@ merged into the reply.
 
 ## Client behaviour (not wire-visible, but part of the contract)
 
-- Retry network errors, `408` and `5xx` with backoff 1 s → 8 s (5 tries); never retry other 4xx.
+- Retry network errors, `408`, `429` and `5xx` with backoff 1 s → 8 s (5 tries); never retry other 4xx.
+- While offline, send nothing and spend no retry: wait until the network is back or the caller cancels.
+- On `upload_not_started` in the middle of an upload, start over from `begin` (up to 3 times). If the lost reply was the
+  commit's, the commit runs a second time: `validate` and `afterSwap` must tolerate that.
+- Calls for the same endpoint within one page or process take turns.
 - On `hash_mismatch` send that file again from byte 0, once.
-- On any final failure call `DELETE {base}/upload` so the lock is freed immediately; staging stays.
+- On any final failure call `DELETE {base}/upload` so the lock is freed immediately (only if this call got it); staging stays.
 
 ## Versioning
 
