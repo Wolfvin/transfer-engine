@@ -35,11 +35,15 @@
       "require": "./dist/data/index.cjs"
     }
   },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsup src/protocol.ts src/server/index.ts src/client/index.ts src/client/node.ts src/data/index.ts --format cjs,esm --dts --clean",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts",
-    "bench": "tsx experiments/bench.ts"
+    "bench": "tsx experiments/bench.ts",
+    "prepare": "npm run build"
   },
   "peerDependencies": {
     "express": ">=4"
