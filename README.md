@@ -20,7 +20,9 @@ that kept dropping), extracted here so it can be experimented on in isolation an
   alternating probes down and up. One connection often cannot fill a path; past the knee more connections only cost.
 - **Atomic swap.** A new version is assembled in a staging folder and replaces the live one in two renames, after your
   validation hook accepts it. A failed upload leaves the old version serving.
-- **Retries** network errors and 5xx with backoff; never retries a 4xx.
+- **Retries** network errors, 429 and 5xx with backoff; never retries another 4xx. The rules can be replaced.
+- **Waits out a lost network.** Offline, nothing is sent and no retry is spent until the connection is back (or you cancel).
+- **Takes turns.** A second upload to the same endpoint waits for the first; `progress.state` says what is going on.
 - **Stall watchdog.** A request that makes no progress for `stallMs` (default 8 s) is aborted and retried at once on a fresh connection
   (on the real path a request would sit at 0 bytes for 15+ s while the next one ran at full speed).
 - **`resilientRequest`**: the same watchdog + retry for an *ordinary single request* (a form post, one photo) without the package protocol.

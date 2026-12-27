@@ -8,18 +8,22 @@
 // @BEHAVIOR: The engine knows nothing about what is uploaded. The host says where (`resolve`) and what makes a
 //            finished upload valid (`commit.validate`); the engine does transport: lock, staging, chunks, resume,
 //            reuse of the live version's files, pruning, and the atomic swap staging → live.
+//            A client may name itself with `?owner=`: the same owner can begin again while its lock is still held, and
+//            requests carrying another owner can neither use nor release it.
 //            Mount it before any body parser: bodies are consumed as raw streams.
 
 import { createWriteStream } from 'node:fs';
 import { mkdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
+import { finished, pipeline } from 'node:stream/promises';
 import { Router, type NextFunction, type Request, type RequestHandler, type Response } from 'express';
 import { DEFAULTS, ERR, FILE_ID_RE } from '../protocol';
 import { Staging, UploadError } from './staging';
 
 export { UploadError };
+
+const OWNER_RE = /^[a-z0-9]{1,32}$/;
 
 export interface UploadTarget {
   /** Lock key — one upload per key at a time (e.g. a session id). */
@@ -80,12 +84,25 @@ export function createUploadRouter<R extends Record<string, unknown> = Record<st
   const lockIdleMs = opts.lockIdleMs ?? DEFAULTS.lockIdleMs;
   const staleMs = opts.staleStagingMs ?? DEFAULTS.staleStagingMs;
   const maxChunk = opts.maxChunkBytes ?? DEFAULTS.maxChunkBytes;
-  const locks = new Map<string, number>();
+  const locks = new Map<string, { at: number; owner?: string }>();
   const isUploading = (key: string) => {
-    const last = locks.get(key);
-    return last !== undefined && Date.now() - last < lockIdleMs;
+    const lock = locks.get(key);
+    return lock !== undefined && Date.now() - lock.at < lockIdleMs;
   };
-  const touch = (key: string) => locks.set(key, Date.now());
+  const touch = (key: string) => {
+    const lock = locks.get(key);
+    if (lock) lock.at = Date.now();
+  };
+  const ownerOf = (req: Request): string | undefined => {
+    const owner = req.query.owner;
+    return typeof owner === 'string' && OWNER_RE.test(owner) ? owner : undefined;
+  };
+  /** False only when both sides named themselves and the names differ (clients without `owner` keep working). */
+  const sameOwner = (key: string, req: Request) => {
+    const held = locks.get(key)?.owner;
+    const asking = ownerOf(req);
+    return !held || !asking || held === asking;
+  };
   const staging = (t: UploadTarget) => new Staging(t.stagingDir, { maxChunkBytes: maxChunk, verifyContentId: opts.verifyContentId });
 
   const wrap = (fn: (req: Request, res: Response) => Promise<void>): RequestHandler => (req: Request, res: Response, _next: NextFunction) => {
@@ -102,7 +119,13 @@ export function createUploadRouter<R extends Record<string, unknown> = Record<st
 
   const locked = async (req: Request): Promise<{ target: UploadTarget; st: Staging }> => {
     const target = await opts.resolve(req);
-    if (!isUploading(target.key)) throw new UploadError(409, ERR.uploadNotStarted);
+    if (!isUploading(target.key) || !sameOwner(target.key, req)) {
+      // Read the body out first: answering while it is still arriving resets the connection, and the client, which has to
+      // start over on this answer, would only see a network error.
+      req.resume();
+      await finished(req).catch(() => undefined);
+      throw new UploadError(409, ERR.uploadNotStarted);
+    }
     touch(target.key);
     return { target, st: staging(target) };
   };
@@ -116,8 +139,9 @@ export function createUploadRouter<R extends Record<string, unknown> = Record<st
 
   router.post('/begin', wrap(async (req, res) => {
     const target = await opts.resolve(req);
-    if (isUploading(target.key)) throw new UploadError(409, ERR.uploadInProgress);
-    touch(target.key);
+    const owner = ownerOf(req);
+    if (isUploading(target.key) && !(owner && locks.get(target.key)?.owner === owner)) throw new UploadError(409, ERR.uploadInProgress);
+    locks.set(target.key, { at: Date.now(), owner });
     const age = await stat(target.stagingDir).then((s) => Date.now() - s.mtimeMs).catch(() => 0);
     if (age > staleMs) await rm(target.stagingDir, { recursive: true, force: true });
     const st = staging(target);
@@ -129,7 +153,7 @@ export function createUploadRouter<R extends Record<string, unknown> = Record<st
   // Frees the lock but keeps what arrived: choosing the same file again resumes.
   router.delete('/upload', wrap(async (req, res) => {
     const target = await opts.resolve(req);
-    locks.delete(target.key);
+    if (sameOwner(target.key, req)) locks.delete(target.key);
     res.json({ ok: true });
   }));
 

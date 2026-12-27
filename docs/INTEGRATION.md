@@ -34,6 +34,11 @@ await uploadPackage({
 - `files[i].id` should be `await contentId(blob)` so the server can verify finished chunked files; any `[a-z0-9]{1,16}` works but is not verified.
 - In a browser the default transport is XHR (real upload progress). In Node pass `transport: nodeTransport` from `upload-engine/client/node`.
 - After a failure or `AbortController.abort()` just call `uploadPackage` again with the same files: it resumes.
+- Offline, the call waits (`progress.state === 'paused'`) until the network is back; only `signal` ends the wait. Give the
+  user a cancel button. The browser's online/offline events are used; pass `network` to supply your own.
+- `progress.state` is `waiting`, `uploading`, `retrying` or `paused`, with `failures` and the latest `error` code.
+- `shouldRetry(failureCount, error)` and `retryDelay(failureCount, error)` replace the default retry rules.
+- `commit.validate` and `commit.afterSwap` can run twice for one upload (the reply was lost): keep them repeatable.
 
 ## One ordinary request instead of a package (a form post, one photo)
 

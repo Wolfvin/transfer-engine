@@ -27,7 +27,7 @@ describe('client: uploadPackage against the real server', () => {
     let n = 0;
     const transport: Transport = {
       async request(init) {
-        const what = `${init.method} ${init.url.replace(h.base, '')}`;
+        const what = `${init.method} ${init.url.replace(h.base, '').replace(/[?&]owner=[0-9a-f]+/, '')}`;
         log.push(what);
         const fault = breakIf?.(init.method, init.url, n++);
         if (fault === 'drop') throw new UploadClientError(0, 'network_error');
@@ -136,6 +136,98 @@ describe('client: uploadPackage against the real server', () => {
     };
     await uploadPackage({ ...base(), transport, files: [f], commit: commit([f.id]), concurrency: 1, stallMs: 50 });
     assert.equal(aborted, 0);
+  });
+
+  /** A network that the test switches off and on. */
+  const fakeNetwork = () => {
+    let online = true;
+    const listeners = new Set<() => void>();
+    return {
+      isOnline: () => online,
+      subscribe: (l: () => void) => { listeners.add(l); return () => { listeners.delete(l); }; },
+      off: () => { online = false; },
+      on: () => { online = true; for (const l of [...listeners]) l(); },
+    };
+  };
+  /** Fails the chunk at 1 MiB once and takes the network down with it. */
+  const dropAt = (network: ReturnType<typeof fakeNetwork>): Transport => {
+    let dropped = false;
+    return {
+      async request(init) {
+        if (!network.isOnline()) throw new UploadClientError(0, 'network_error');
+        if (!dropped && init.url.includes('offset=1048576')) {
+          dropped = true;
+          network.off();
+          throw new UploadClientError(0, 'network_error');
+        }
+        return nodeTransport.request(init);
+      },
+    };
+  };
+
+  it('offline: waits without spending retries, then finishes when the network is back', async () => {
+    const f = file(randomBytes(3 * 1024 * 1024));
+    const network = fakeNetwork();
+    const states: string[] = [];
+    await uploadPackage({
+      ...base(), transport: dropAt(network), network, retries: 0, files: [f], commit: commit([f.id]), concurrency: 1,
+      onProgress: (p) => {
+        if (states.at(-1) !== p.state) states.push(p.state);
+        if (p.state === 'paused') setTimeout(network.on, 30);
+      },
+    });
+    assert.ok(states.includes('paused'), states.join());
+    assert.equal(states.at(-1), 'uploading');
+  });
+
+  it('offline: cancelling ends the wait, and the same upload gets back in although its lock was never freed', async () => {
+    const f = file(randomBytes(3 * 1024 * 1024));
+    const network = fakeNetwork();
+    const ctl = new AbortController();
+    await assert.rejects(
+      uploadPackage({ ...base(), transport: dropAt(network), network, files: [f], commit: commit([f.id]), concurrency: 1, signal: ctl.signal,
+        onProgress: (p) => { if (p.state === 'paused') ctl.abort(); } }),
+      (e: unknown) => e instanceof UploadClientError && e.code === 'upload_cancelled',
+    );
+    assert.equal(h.engine.isUploading('k1'), true); // the DELETE could not get through
+    await uploadPackage({ ...base(), files: [f], commit: commit([f.id]), concurrency: 1 });
+    assert.equal(h.engine.isUploading('k1'), false);
+  });
+
+  it('a lock the server forgot in the middle makes the call start over and finish', async () => {
+    const f = file(randomBytes(3 * 1024 * 1024));
+    let forgot = false;
+    const { log, transport } = spy((_m, url) => {
+      if (!forgot && url.includes('offset=1048576')) { forgot = true; h.engine.forget('k1'); }
+      return undefined;
+    });
+    await uploadPackage({ ...base(), transport, files: [f], commit: commit([f.id]), concurrency: 1 });
+    assert.equal(log.filter((l) => l === 'POST /begin').length, 2);
+  });
+
+  it('two calls for one endpoint take turns instead of being refused', async () => {
+    const a = file(randomBytes(3 * 1024 * 1024));
+    const b = file(randomBytes(5000));
+    const states: string[] = [];
+    await Promise.all([
+      uploadPackage({ ...base(), files: [a], commit: commit([a.id]) }),
+      uploadPackage({ ...base(), files: [b], commit: commit([b.id]), onProgress: (p) => states.push(p.state) }),
+    ]);
+    assert.equal(states[0], 'waiting');
+    assert.equal((await h.files('live')).includes(`f-${b.id}`), true);
+  });
+
+  it('a 429 is repeated', async () => {
+    const f = file(randomBytes(4000));
+    let n = 0;
+    const transport: Transport = {
+      async request(init) {
+        if (init.url.includes('/files/') && n++ === 0) return { status: 429, json: {} };
+        return nodeTransport.request(init);
+      },
+    };
+    await uploadPackage({ ...base(), transport, files: [f], commit: commit([f.id]) });
+    assert.equal(n, 2);
   });
 
   it('reports progress that ends at the total', async () => {

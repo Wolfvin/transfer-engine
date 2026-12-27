@@ -85,6 +85,17 @@ describe('resilientRequest', () => {
     assert.equal(refused.attempts(), 1);
   });
 
+  it('POST: a 429 is repeated; offline does not make a sent POST repeatable', async () => {
+    const limited = scripted([async () => ({ status: 429, json: {} }), good]);
+    await resilientRequest({ ...base, transport: limited.transport, method: 'POST' });
+    assert.equal(limited.attempts(), 2);
+    let online = true;
+    const network = { isOnline: () => online, subscribe: () => () => undefined };
+    const lost = scripted([async () => { online = false; throw new UploadClientError(0, 'network_error'); }, good]);
+    await assert.rejects(resilientRequest({ ...base, transport: lost.transport, network, method: 'POST' }), (e: unknown) => e instanceof UploadClientError && e.code === 'network_error');
+    assert.equal(lost.attempts(), 1);
+  });
+
   it('gives up after `retries` and reports the last error', async () => {
     const { transport, attempts } = scripted([dropped]);
     await assert.rejects(resilientRequest({ ...base, transport, method: 'PUT', retries: 2 }), (e: unknown) => e instanceof UploadClientError && e.code === 'network_error');

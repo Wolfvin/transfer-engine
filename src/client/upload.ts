@@ -5,7 +5,10 @@
 // @FLOW:     UPLOAD_PROTOCOL
 // @CALLS:    POST /begin, PUT /files/:id, PUT /files/:id/chunk?offset&total, PUT / (commit), DELETE /upload
 // @MUTATES:  none locally; the server's staging folder
-// @BEHAVIOR: begin tells what the server already has, so complete files are skipped and partial files only get their
+// @BEHAVIOR: Calls for the same endpoint take turns (within one page or process). Each names itself with an `owner` made
+//            from the files and the commit body, so the same upload gets its lock back after a dropped network or a closed
+//            tab, and nobody else's lock is touched. If the server forgot the lock meanwhile (long pause, restart), the
+//            call starts over with begin. Offline, it waits (see ./request). begin tells what the server already has, so complete files are skipped and partial files only get their
 //            missing byte ranges. Work is cut into tasks (a small file, or one chunk of a big one) that run through a
 //            pool whose size is fixed or chosen by AdaptiveController from the measured total rate. A request that makes
 //            no progress for `stallMs` is aborted and retried on a fresh connection (measured on a real path: a request
@@ -16,7 +19,7 @@
 
 import { DEFAULTS, ERR, missingChunks, sumRanges, type BeginReply, type Range } from '../protocol';
 import { AdaptiveController } from './adaptive';
-import { attempt, retrying } from './request';
+import { attempt, retrying, type RetryRules, type Trouble } from './request';
 import { defaultTransport, UploadClientError, type Transport } from './transport';
 
 export interface UploadFile {
@@ -33,9 +36,15 @@ export interface Progress {
   connections: number;
   /** Total bytes/sec over the last window (0 until the first window ends). */
   bytesPerSec: number;
+  /** `waiting`: behind an earlier upload to the same endpoint. `paused`: offline. */
+  state: 'waiting' | 'uploading' | 'retrying' | 'paused';
+  /** Failed tries of the request in trouble (0 when none is). */
+  failures: number;
+  /** Code of the latest error while retrying or paused. */
+  error?: string;
 }
 
-export interface UploadOptions {
+export interface UploadOptions extends RetryRules {
   /** URL prefix of the engine's router, e.g. `/api/panggung/sessions/abc/deck`. */
   endpoint: string;
   files: UploadFile[];
@@ -60,7 +69,64 @@ export interface UploadOptions {
 
 type Task = { file: UploadFile; range?: Range };
 
+/** Times a call starts over with begin because the server no longer knows its lock. */
+const MAX_RESTARTS = 3;
+
+/** FNV-1a over what makes two calls "the same upload". Only tells uploads apart; it protects nothing. */
+async function ownerOf(o: UploadOptions): Promise<string> {
+  const commit = typeof o.commit.body === 'string' ? o.commit.body : await o.commit.body.text();
+  const text = o.files.map((f) => `${f.id}:${f.blob.size}`).sort().join(',') + '|' + commit;
+  let h = 0xcbf29ce484222325n;
+  for (let i = 0; i < text.length; i++) h = BigInt.asUintN(64, (h ^ BigInt(text.charCodeAt(i))) * 0x100000001b3n);
+  return h.toString(16).padStart(16, '0');
+}
+
+/** Last caller in line per endpoint. */
+const lines = new Map<string, Promise<void>>();
+
+/** Resolves when earlier calls for `key` are done; returns the function that lets the next one in. */
+async function takeTurn(key: string, signal: AbortSignal | undefined, onWait: () => void): Promise<() => void> {
+  const ahead = lines.get(key);
+  let release!: () => void;
+  const mine = new Promise<void>((resolve) => { release = resolve; });
+  const tail = (ahead ?? Promise.resolve()).then(() => mine);
+  lines.set(key, tail);
+  void tail.then(() => { if (lines.get(key) === tail) lines.delete(key); });
+  if (ahead) {
+    onWait();
+    await new Promise<void>((resolve) => {
+      void ahead.then(resolve);
+      signal?.addEventListener('abort', () => resolve(), { once: true });
+      if (signal?.aborted) resolve();
+    });
+  }
+  if (signal?.aborted) {
+    release();
+    throw new UploadClientError(0, 'upload_cancelled');
+  }
+  return release;
+}
+
 export async function uploadPackage<R extends Record<string, unknown> = Record<string, unknown>>(o: UploadOptions): Promise<R> {
+  const total = o.files.reduce((n, f) => n + f.blob.size, 0) + (typeof o.commit.body === 'string' ? o.commit.body.length : o.commit.body.size);
+  const release = await takeTurn(o.endpoint, o.signal, () => o.onProgress?.({ done: 0, total, reused: 0, connections: 0, bytesPerSec: 0, state: 'waiting', failures: 0 }));
+  try {
+    const owner = await ownerOf(o);
+    const resets = new Set<string>(); // files whose hash check failed once already
+    for (let restarts = 0; ; restarts++) {
+      try {
+        return await uploadOnce<R>(o, total, owner, resets);
+      } catch (e) {
+        if (!(e instanceof UploadClientError && e.code === ERR.uploadNotStarted) || restarts >= MAX_RESTARTS) throw e;
+      }
+    }
+  } finally {
+    release();
+  }
+}
+
+/** One pass from begin to commit. */
+async function uploadOnce<R extends Record<string, unknown>>(o: UploadOptions, total: number, owner: string, resets: Set<string>): Promise<R> {
   const transport = o.transport ?? defaultTransport();
   const chunkBytes = o.chunkBytes ?? DEFAULTS.chunkBytes;
   const chunkedFrom = o.chunkedFromBytes ?? DEFAULTS.chunkedFromBytes;
@@ -77,18 +143,39 @@ export async function uploadPackage<R extends Record<string, unknown> = Record<s
   const signal = inner.signal;
 
   const send = async (method: 'POST' | 'PUT' | 'DELETE', path: string, body?: Blob | string, extra: Record<string, string> = {}, onBytes?: (n: number) => void) => {
-    const r = await attempt(transport, { method, url: o.endpoint + path, headers: { ...o.headers?.(), ...extra }, body, onBytes, signal }, { stallMs, signal });
+    const url = `${o.endpoint}${path}${path.includes('?') ? '&' : '?'}owner=${owner}`;
+    const r = await attempt(transport, { method, url, headers: { ...o.headers?.(), ...extra }, body, onBytes, signal }, { stallMs, signal });
     if (r.status < 200 || r.status >= 300) throw new UploadClientError(r.status, typeof r.json.error === 'string' ? r.json.error : 'request_failed', r.json);
     return r.json;
   };
+  const troubles = new Map<symbol, Trouble>(); // one entry per request that is paused or being repeated
+  let report = () => {};
+  const standing = (): Pick<Progress, 'state' | 'failures' | 'error'> => {
+    const all = [...troubles.values()];
+    const worst = all.find((t) => t.state === 'paused') ?? all[0];
+    return worst ? { state: worst.state, failures: worst.failures, error: worst.error?.code } : { state: 'uploading', failures: 0 };
+  };
   // Every request of the protocol is safe to repeat (files and chunks are written at fixed names/offsets; the commit is validated again).
-  const withRetry = <T>(fn: () => Promise<T>): Promise<T> => retrying(fn, { retries, signal, sleep, idempotent: true });
+  const withRetry = <T>(fn: () => Promise<T>): Promise<T> => {
+    const me = Symbol();
+    return retrying(fn, {
+      retries, signal, sleep, idempotent: true, shouldRetry: o.shouldRetry, retryDelay: o.retryDelay, network: o.network,
+      onTrouble: (t) => {
+        if (!t && !troubles.has(me)) return;
+        if (t) troubles.set(me, t);
+        else troubles.delete(me);
+        report();
+      },
+    });
+  };
 
+  let locked = false; // only the call that got the lock may give it back
   try {
+    report = () => o.onProgress?.({ done: 0, total, reused: 0, connections: 0, bytesPerSec: 0, ...standing() });
     const begin = (await withRetry(() => send('POST', '/begin'))) as unknown as BeginReply;
+    locked = true;
 
     // ---- plan: skip what the server has, cut the rest into tasks
-    const total = o.files.reduce((n, f) => n + f.blob.size, 0) + (typeof o.commit.body === 'string' ? o.commit.body.length : o.commit.body.size);
     let reused = 0;
     const big: Task[] = [];
     const small: Task[] = [];
@@ -119,10 +206,9 @@ export async function uploadPackage<R extends Record<string, unknown> = Record<s
     const fixed = typeof o.concurrency === 'number' ? Math.max(1, Math.floor(o.concurrency)) : null;
     let limit = fixed ?? controller.limit;
     let running = 0;
-    const report = () => o.onProgress?.({ done: doneBytes(), total, reused, connections: running, bytesPerSec });
+    report = () => o.onProgress?.({ done: doneBytes(), total, reused, connections: running, bytesPerSec, ...standing() });
     report();
 
-    const resets = new Set<string>(); // files whose hash check failed once already
     const runTask = async (task: Task) => {
       const { file, range } = task;
       const onBytes = (n: number) => { inFlight.set(task, n); };
@@ -171,7 +257,7 @@ export async function uploadPackage<R extends Record<string, unknown> = Record<s
           bytesPerSec = Math.max(0, ((bytes - lastWindowBytes) / Math.max(1, now - lastAt)) * 1000);
           lastWindowBytes = bytes;
           lastAt = now;
-          if (fixed === null && tasks.length + running > 1) {
+          if (fixed === null && tasks.length + running > 1 && troubles.size === 0) { // a pause says nothing about the link
             limit = controller.observe(bytesPerSec);
             pump();
           }
@@ -188,8 +274,9 @@ export async function uploadPackage<R extends Record<string, unknown> = Record<s
     report();
     return reply as R;
   } catch (e) {
-    // Free the lock but keep the staging folder: the next call with the same files resumes.
-    await transport.request({ method: 'DELETE', url: o.endpoint + '/upload', headers: { ...o.headers?.() } }).catch(() => undefined);
+    // Free the lock but keep the staging folder: the next call with the same files resumes. If this request cannot get
+    // through either, that next call still gets in, because it carries the same owner.
+    if (locked) await transport.request({ method: 'DELETE', url: `${o.endpoint}/upload?owner=${owner}`, headers: { ...o.headers?.() } }).catch(() => undefined);
     throw o.signal?.aborted ? new UploadClientError(0, 'upload_cancelled') : e;
   } finally {
     o.signal?.removeEventListener('abort', abort);

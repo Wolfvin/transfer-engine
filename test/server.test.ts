@@ -28,6 +28,18 @@ describe('server: protocol', () => {
     await abort();
   });
 
+  it('the same owner may begin again; another owner can neither use nor release the lock', async () => {
+    const begin2 = (owner: string) => call('POST', `${h.base}/begin?owner=${owner}`);
+    assert.equal((await begin2('mine')).status, 200);
+    assert.equal((await begin2('mine')).status, 200);
+    assert.equal((await begin2('theirs')).json.error, 'upload_in_progress');
+    assert.equal((await call('PUT', `${h.base}/files/aa?owner=theirs`, 'x')).json.error, 'upload_not_started');
+    await call('DELETE', `${h.base}/upload?owner=theirs`);
+    assert.equal(h.engine.isUploading('k1'), true);
+    await call('DELETE', `${h.base}/upload?owner=mine`);
+    assert.equal(h.engine.isUploading('k1'), false);
+  });
+
   it('stores small files, commits, prunes what the commit does not list, and swaps staging into live', async () => {
     await begin();
     assert.equal((await call('PUT', `${h.base}/files/keep1`, 'KEEP')).status, 200);
