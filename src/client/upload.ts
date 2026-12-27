@@ -49,8 +49,6 @@ export interface UploadOptions extends RetryRules {
   signal?: AbortSignal;
   onProgress?: (p: Progress) => void;
   transport?: Transport;
-  /** Test hook: replaces the real backoff wait. */
-  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 type Task = { file: UploadFile; range?: Range };

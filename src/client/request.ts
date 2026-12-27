@@ -1,7 +1,7 @@
 // @WHAT: One resilient HTTP request — stall watchdog + retry with backoff — usable on its own for ordinary single-request
 //        uploads (a form post, one photo) and as the building block of uploadPackage
 // @PART:  client
-// @ENTRY: attempt, retrying, resilientRequest, browserNetwork
+// @ENTRY: watchdog, attempt, retrying, resilientRequest, browserNetwork
 //
 // @BEHAVIOR: A request that makes no progress for `stallMs` is aborted and retried on a fresh connection (measured on a real
 //            path: a request sat at 0 bytes for 15+ s while the next one on a new connection ran at full speed). Progress means
@@ -24,28 +24,47 @@ export interface AttemptOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Aborts its own `signal` when `arm` is not called again within the given time, or when the caller's signal aborts.
+ * `stalled` tells the two apart. A time of 0 never fires.
+ */
+export function watchdog(outer?: AbortSignal) {
+  const ctl = new AbortController();
+  const forward = () => ctl.abort();
+  outer?.addEventListener('abort', forward, { once: true });
+  if (outer?.aborted) ctl.abort();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const dog = {
+    signal: ctl.signal,
+    stalled: false,
+    abort: forward,
+    arm(ms: number) {
+      if (ms <= 0) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => { dog.stalled = true; ctl.abort(); }, ms);
+    },
+    stop() {
+      clearTimeout(timer);
+      outer?.removeEventListener('abort', forward);
+    },
+  };
+  return dog;
+}
+
 /** One request with the watchdog. Throws `TransferError('stalled', { phase })`; `phase` says whether it hung while sending or waiting for the answer. */
 export async function attempt(transport: Transport, init: RequestInit2, o: AttemptOptions): Promise<Reply> {
   const body = init.body;
   const size = body === undefined ? 0 : typeof body === 'string' ? body.length : typeof Blob !== 'undefined' && body instanceof Blob ? body.size : -1; // -1: unknown (FormData)
-  const ctl = new AbortController();
-  const forward = () => ctl.abort();
-  o.signal?.addEventListener('abort', forward, { once: true });
-  if (o.signal?.aborted) ctl.abort();
-  let stalled = false;
+  const dog = watchdog(o.signal);
   let sent = size === 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const watch = o.stallMs > 0 && transport.reportsProgress === true;
   const arm = () => {
-    if (!watch) return;
-    clearTimeout(timer);
-    timer = setTimeout(() => { stalled = true; ctl.abort(); }, sent ? o.stallMs * 2 : o.stallMs);
+    if (transport.reportsProgress) dog.arm(sent ? o.stallMs * 2 : o.stallMs);
   };
   arm();
   try {
     return await transport.request({
       ...init,
-      signal: ctl.signal,
+      signal: dog.signal,
       onBytes: (n) => {
         if (size >= 0 && n >= size) sent = true;
         arm();
@@ -54,11 +73,10 @@ export async function attempt(transport: Transport, init: RequestInit2, o: Attem
       onSent: () => { sent = true; arm(); init.onSent?.(); },
     });
   } catch (e) {
-    if (stalled && !o.signal?.aborted) throw new TransferError(0, 'stalled', { phase: sent ? 'waiting' : 'sending' });
+    if (dog.stalled && !o.signal?.aborted) throw new TransferError(0, 'stalled', { phase: sent ? 'waiting' : 'sending' });
     throw e;
   } finally {
-    clearTimeout(timer);
-    o.signal?.removeEventListener('abort', forward);
+    dog.stop();
   }
 }
 
@@ -102,6 +120,8 @@ export interface RetryRules {
   shouldRetry?: (failureCount: number, error: TransferError) => boolean;
   /** Replaces the default backoff (1 s → 8 s). `failureCount` starts at 0. */
   retryDelay?: (failureCount: number, error: TransferError) => number;
+  /** Test hook: replaces the real backoff wait. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Default: the browser's online/offline events. */
   network?: NetworkState;
 }
@@ -110,8 +130,6 @@ export interface RetryOptions extends RetryRules {
   retries: number;
   onTrouble?: (trouble: Trouble | undefined) => void;
   signal?: AbortSignal;
-  /** Replaces the real backoff wait (tests). */
-  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** The request is safe to repeat even if the first try reached the server. */
   idempotent: boolean;
 }
@@ -186,7 +204,6 @@ export interface ResilientRequestOptions extends RetryRules {
   retries?: number;
   /** Default: true for GET/PUT/DELETE, false for POST. */
   idempotent?: boolean;
-  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 /** An ordinary single request (a form post, one photo) with the watchdog and safe retries. Resolves with the JSON body of a 2xx answer. */

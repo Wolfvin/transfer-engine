@@ -14,7 +14,7 @@ import { DEFAULTS, ERR } from '../protocol';
 import { contentId } from './content-id';
 import { runPool } from './pool';
 import { troubleBoard, waitingProgress, type Progress } from './progress';
-import { retrying, type RetryRules } from './request';
+import { retrying, watchdog, type RetryRules } from './request';
 import { memoryStore, type DownloadStore } from './store';
 import { takeTurn } from './turns';
 import { TransferError } from './transport';
@@ -39,8 +39,6 @@ export interface DownloadOptions extends RetryRules {
   signal?: AbortSignal;
   onProgress?: (p: Progress) => void;
   fetch?: typeof fetch;
-  /** Test hook: replaces the real backoff wait. */
-  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 /** Times a download starts over because the file changed under it. */
@@ -73,20 +71,10 @@ interface Answer {
 /** One GET with the stall watchdog; `onBytes` counts what has arrived. */
 async function get(o: DownloadOptions, range: string, signal: AbortSignal, onBytes: (n: number) => void): Promise<Answer> {
   const stallMs = o.stallMs ?? 8000;
-  const ctl = new AbortController();
-  const forward = () => ctl.abort();
-  signal.addEventListener('abort', forward, { once: true });
-  if (signal.aborted) ctl.abort();
-  let stalled = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const arm = () => {
-    if (stallMs <= 0) return;
-    clearTimeout(timer);
-    timer = setTimeout(() => { stalled = true; ctl.abort(); }, stallMs);
-  };
-  arm();
+  const dog = watchdog(signal);
+  dog.arm(stallMs);
   try {
-    const res = await (o.fetch ?? fetch)(o.url, { headers: { ...o.headers?.(), Range: range }, cache: 'no-store', signal: ctl.signal });
+    const res = await (o.fetch ?? fetch)(o.url, { headers: { ...o.headers?.(), Range: range }, cache: 'no-store', signal: dog.signal });
     // 416 with "*/0" is how a server says the file is empty.
     const empty = res.status === 416 && res.headers.get('content-range') === 'bytes */0';
     if (res.status !== 200 && res.status !== 206 && !empty) throw new TransferError(res.status, 'request_failed');
@@ -96,19 +84,18 @@ async function get(o: DownloadOptions, range: string, signal: AbortSignal, onByt
     for (let chunk = await reader?.read(); chunk && !chunk.done; chunk = await reader!.read()) {
       parts.push(chunk.value as Uint8Array<ArrayBuffer>);
       received += chunk.value.length;
-      arm();
+      dog.arm(stallMs);
       onBytes(received);
     }
     return { status: empty ? 200 : res.status, headers: res.headers, body: new Blob(parts, { type: res.headers.get('content-type') ?? '' }) };
   } catch (e) {
-    ctl.abort(); // let go of the connection of a refused or half-read answer
+    dog.abort(); // let go of the connection of a refused or half-read answer
     if (signal.aborted) throw new TransferError(0, 'cancelled');
-    if (stalled) throw new TransferError(0, 'stalled', { phase: 'waiting' });
+    if (dog.stalled) throw new TransferError(0, 'stalled', { phase: 'waiting' });
     if (e instanceof TransferError) throw e;
     throw new TransferError(0, 'network_error', { cause: String(e) });
   } finally {
-    clearTimeout(timer);
-    signal.removeEventListener('abort', forward);
+    dog.stop();
   }
 }
 
@@ -142,7 +129,7 @@ async function downloadOnce(o: DownloadOptions, key: string, store: DownloadStor
       await store.clear(key);
       throw new TransferError(0, ERR.hashMismatch);
     }
-    await store.clear(key);
+    await store.clear(key); // the caller has the file now
     return blob;
   };
 
